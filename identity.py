@@ -190,7 +190,11 @@ class Identity:
                 conn.execute(
                     select(users, sessions.c.expires)
                     .join(sessions, sessions.c.user == users.c.id)
-                    .where(sessions.c.digest == key, sessions.c.expires > int(time.time()))
+                    .where(
+                        sessions.c.digest == key,
+                        sessions.c.expires > int(time.time()),
+                        users.c.provider == self.provider.key,
+                    )
                 )
                 .mappings()
                 .first()

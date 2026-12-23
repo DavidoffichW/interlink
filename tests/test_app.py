@@ -15,6 +15,8 @@ from icalendar import Calendar
 from joserfc import jwt
 from joserfc.jwk import RSAKey
 from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
 
 from app import Settings, create_app
 from identity import SESSION, GoogleIdentity, LocalIdentity, verify_google
@@ -37,12 +39,13 @@ def client(settings):
 
 
 def login(client, name):
-    response = client.post("/auth/local", headers=POST, json={"name": name})
+    origin = str(client.base_url).rstrip("/")
+    response = client.post("/auth/local", headers={"Origin": origin}, json={"name": name})
     assert response.status_code == 200
     token = client.cookies[SESSION]
     assert "HttpOnly" in response.headers["set-cookie"]
     client.cookies.clear()
-    return {"Cookie": f"{SESSION}={token}", **POST}
+    return {"Cookie": f"{SESSION}={token}", "Origin": origin}
 
 
 def get_me(client, auth):
@@ -107,6 +110,14 @@ def test_session_rotation_logout_and_public_projection(client, room):
     assert get_me(client, jon)["id"] != before["id"]
 
 
+def test_provider_change_cannot_reuse_local_sessions(client, settings):
+    session = login(client, "Maya Chen")
+    google = replace(settings, identity="google", client_id="public-id", client_secret="fixture-only")
+    with TestClient(create_app(google), base_url=ORIGIN, client=("127.0.0.1", 51000)) as other:
+        assert other.get("/api/me", headers=session).status_code == 401
+        assert other.post("/auth/local", headers=POST, json={"name": "Maya Chen"}).status_code == 404
+
+
 def test_conversation_pair_and_isolation(client, room):
     maya, jon, riley, channel = room
     assert open_channel(client, jon, maya) == channel
@@ -129,37 +140,76 @@ def test_message_bounds(client, room, text, status):
 
 def next_event(socket, kind):
     for _ in range(12):
-        result = socket.receive_json()
+        result = json.loads(socket.recv(timeout=5))
         if result["type"] == kind:
             return result
     pytest.fail(f"Did not receive {kind}")
 
 
-def test_realtime_two_connections_and_reconnect(client, room):
-    maya, jon, riley, channel = room
-    sibling = login(client, "Jon Bell")
-    other = open_channel(client, maya, riley)
+def test_realtime_two_connections_and_reconnect(live_server):
+    with httpx.Client(base_url=live_server, trust_env=False, timeout=5) as client:
+        maya, jon, riley = [login(client, name) for name in LocalIdentity.local_names]
+        sibling = login(client, "Jon Bell")
+        channel = open_channel(client, maya, jon)
+        other = open_channel(client, maya, riley)
+        path = f"/api/conversations/{channel}/messages"
+        url = live_server.replace("http:", "ws:", 1) + "/live"
+
+        def socket_for(actor):
+            return connect(
+                url,
+                additional_headers={"Cookie": actor["Cookie"]},
+                origin=live_server,
+                open_timeout=5,
+                close_timeout=3,
+                proxy=None,
+            )
+
+        def online():
+            peers = client.get("/api/conversations", headers=maya).json()
+            return next(row for row in peers if row["id"] == channel)["peer"]["online"]
+
+        with socket_for(jon) as first:
+            assert json.loads(first.recv(timeout=5)) == {"type": "ready"}
+            with socket_for(sibling) as second:
+                assert json.loads(second.recv(timeout=5)) == {"type": "ready"}
+                assert online()
+                client.post(
+                    f"/api/conversations/{other}/messages", headers=maya, json={"text": "other"}
+                ).raise_for_status()
+                sent = client.post(path, headers=maya, json={"text": "private"}).json()
+                assert next_event(first, "message")["message"] == sent
+                assert next_event(second, "message")["message"] == sent
+            assert online()
+        for _ in range(30):
+            if not online():
+                break
+            time.sleep(0.05)
+        assert not online()
+        sent = client.post(path, headers=maya, json={"text": "offline"}).json()
+        with socket_for(jon) as again:
+            assert json.loads(again.recv(timeout=5)) == {"type": "ready"}
+            assert client.get(path, headers=jon).json()["messages"][-1] == sent
+            client.post("/auth/logout", headers=jon, json={}).raise_for_status()
+            with pytest.raises(ConnectionClosed):
+                next_event(again, "message")
+
+
+def test_external_sqlite_writer_fails_closed_and_recovers(client, room, settings):
+    maya, jon, _, channel = room
     path = f"/api/conversations/{channel}/messages"
-    with client.websocket_connect(ORIGIN.replace("http", "ws", 1) + "/live", headers=jon) as first:
-        assert first.receive_json() == {"type": "ready"}
-        with client.websocket_connect(ORIGIN.replace("http", "ws", 1) + "/live", headers=sibling) as second:
-            assert second.receive_json() == {"type": "ready"}
-            assert client.get("/api/conversations", headers=maya).json()[0]["peer"]["online"]
-            client.post(
-                f"/api/conversations/{other}/messages", headers=maya, json={"text": "other"}
-            ).raise_for_status()
-            sent = client.post(path, headers=maya, json={"text": "private"}).json()
-            assert next_event(first, "message")["message"] == sent
-            assert next_event(second, "message")["message"] == sent
-        peers = client.get("/api/conversations", headers=maya).json()
-        assert next(row for row in peers if row["id"] == channel)["peer"]["online"]
-    sent = client.post(path, headers=maya, json={"text": "offline"}).json()
-    with client.websocket_connect(ORIGIN.replace("http", "ws", 1) + "/live", headers=jon) as again:
-        assert again.receive_json() == {"type": "ready"}
-        assert client.get(path, headers=jon).json()["messages"][-1] == sent
-        client.post("/auth/logout", headers=jon, json={}).raise_for_status()
-        with pytest.raises(WebSocketDisconnect):
-            next_event(again, "message")
+    with sqlite3.connect(settings.database) as other:
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            failed = client.post(path, headers=maya, json={"text": "Blocked by another writer"})
+            assert failed.status_code == 503
+            assert failed.headers["Retry-After"] == "1"
+            assert client.get(path, headers=jon).json()["messages"] == []
+        finally:
+            other.rollback()
+    success = client.post(path, headers=maya, json={"text": "Successful after release"})
+    assert success.status_code == 201
+    assert client.get(path, headers=jon).json()["messages"] == [success.json()]
 
 
 def test_history_paginates_and_survives_restart(client, settings, room):
@@ -387,8 +437,6 @@ def test_google_calendar_errors(upstream, expected):
 
 def test_scheduling_provider_substitution(settings):
     class Provider(LocalIdentity):
-        key = "google"
-
         async def begin(self, callback, flow, scope):
             assert CALENDAR_SCOPE in scope
             return "https://accounts.example.invalid/authorize?state=" + flow["state"]

@@ -34,10 +34,13 @@ class Messaging:
     def __init__(self, store):
         self.store = store
 
-    def directory(self, actor, online):
+    def directory(self, actor, provider, online):
         with self.store.read() as conn:
             rows = conn.execute(
-                select(users).where(users.c.id != actor).order_by(users.c.name, users.c.id).limit(100)
+                select(users)
+                .where(users.c.id != actor, users.c.provider == provider)
+                .order_by(users.c.name, users.c.id)
+                .limit(100)
             ).mappings()
             return [public_profile(row, row["id"] in online) for row in rows]
 
@@ -57,7 +60,11 @@ class Messaging:
             raise HTTPException(422, "Choose another person.")
         left, right = sorted((actor, peer))
         with self.store.write() as conn:
-            if conn.scalar(select(users.c.id).where(users.c.id == peer)) is None:
+            provider = select(users.c.provider).where(users.c.id == actor).scalar_subquery()
+            if (
+                conn.scalar(select(users.c.id).where(users.c.id == peer, users.c.provider == provider))
+                is None
+            ):
                 raise HTTPException(404, "Person not found.")
             channel = conn.scalar(
                 select(conversations.c.id).where(
@@ -204,11 +211,11 @@ class SocketHub:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
             existing.remove(connection)
             if not existing:
                 self.connections.pop(actor)
                 self.presence(actor, False)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     async def write(socket, connection):

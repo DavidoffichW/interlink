@@ -23,7 +23,7 @@ from scheduling import (
     Proposal,
     Scheduling,
 )
-from storage import Storage
+from storage import Storage, StorageBusy
 
 
 @dataclass(frozen=True)
@@ -142,6 +142,14 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
         )
         return response
 
+    @app.exception_handler(StorageBusy)
+    async def storage_busy(request, error):
+        return JSONResponse(
+            {"detail": "The database is busy. Check the conversation before trying again."},
+            status_code=503,
+            headers={"Retry-After": "1"},
+        )
+
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request, error):
         return JSONResponse({"detail": "Check the fields and try again."}, status_code=422)
@@ -226,7 +234,7 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
 
     @app.get("/api/people")
     async def people(actor=Depends(identity.user)):
-        return await run_in_threadpool(messaging.directory, actor["id"], hub.online())
+        return await run_in_threadpool(messaging.directory, actor["id"], actor["provider"], hub.online())
 
     @app.get("/api/conversations")
     async def channels(actor=Depends(identity.user)):

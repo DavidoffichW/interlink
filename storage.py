@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
+from threading import Lock
 
 from sqlalchemy import (
     CheckConstraint,
@@ -17,6 +19,7 @@ from sqlalchemy import (
     event,
 )
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import OperationalError
 
 schema = MetaData()
 users = Table(
@@ -86,10 +89,19 @@ appointments = Table(
 )
 
 
+class StorageBusy(RuntimeError):
+    """The operation could not obtain SQLite write authority in time."""
+
+
 class Storage:
     def __init__(self, path: Path):
         self.path = path
-        self.engine = create_engine(URL.create("sqlite", database=str(path)), connect_args={"timeout": 5})
+        self.writer = Lock()
+        self.engine = create_engine(
+            URL.create("sqlite", database=str(path)),
+            connect_args={"timeout": 1},
+            hide_parameters=True,
+        )
         event.listen(self.engine, "connect", self._connection)
 
     @staticmethod
@@ -107,6 +119,15 @@ class Storage:
 
     @contextmanager
     def write(self):
-        with self.engine.begin() as conn:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            yield conn
+        if not self.writer.acquire(timeout=2):
+            raise StorageBusy("Database writer is busy.")
+        try:
+            with self.engine.begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                yield conn
+        except OperationalError as error:
+            if getattr(error.orig, "sqlite_errorcode", 0) & 0xFF in {SQLITE_BUSY, SQLITE_LOCKED}:
+                raise StorageBusy("Database writer is busy.") from None
+            raise
+        finally:
+            self.writer.release()
