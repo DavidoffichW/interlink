@@ -1,5 +1,6 @@
 """External identities, ephemeral OAuth flows and opaque application sessions."""
 
+import base64
 import hashlib
 import secrets
 import time
@@ -70,7 +71,7 @@ class LocalIdentity:
         raise HTTPException(404, "External sign-in is unavailable.")
 
 
-def verify_google(token, keys, client_id, nonce):
+def verify_google(token, keys, client_id, nonce, access_token=None):
     try:
         claims = jwt.decode(token, KeySet.import_key_set(keys), algorithms=["RS256"]).claims
         jwt.JWTClaimsRegistry(
@@ -96,6 +97,14 @@ def verify_google(token, keys, client_id, nonce):
             or claims.get("nonce") != nonce
         ):
             raise ValueError("Google claims do not match this flow.")
+        if "at_hash" in claims:
+            # OIDC Core 3.1.3.8 binds the access token to this RS256 identity token.
+            if not isinstance(access_token, str) or not access_token.isascii():
+                raise ValueError("Missing access token.")
+            half_hash = hashlib.sha256(access_token.encode("ascii")).digest()[:16]
+            expected = base64.urlsafe_b64encode(half_hash).rstrip(b"=").decode("ascii")
+            if claims["at_hash"] != expected:
+                raise ValueError("Mismatched Google access token.")
         name = claims.get("name")
         email = claims.get("email")
         return Account(
@@ -152,7 +161,9 @@ class GoogleIdentity:
             raise HTTPException(502, "Google sign-in is temporarily unavailable.") from None
         if not isinstance(token.get("id_token"), str):
             raise HTTPException(401, "Google did not return an identity token.")
-        return verify_google(token["id_token"], keys, self.client_id, flow["nonce"]), token
+        return verify_google(
+            token["id_token"], keys, self.client_id, flow["nonce"], token.get("access_token")
+        ), token
 
 
 class ProfileEdit(BaseModel):

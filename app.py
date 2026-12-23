@@ -2,7 +2,7 @@
 
 import os
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,7 +33,7 @@ class Settings:
     identity: str = "local"
     calendar: str = "ics"
     client_id: str = ""
-    client_secret: str = ""
+    client_secret: str = field(default="", repr=False)
 
     @classmethod
     def load(cls):
@@ -54,7 +54,8 @@ class Settings:
         url = urlsplit(self.origin)
         loopback = url.hostname in {"127.0.0.1", "localhost"}
         if (
-            not url.hostname
+            any(ord(char) <= 32 or ord(char) >= 127 for char in self.origin)
+            or not url.hostname
             or url.username
             or url.password
             or url.query
@@ -117,6 +118,10 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
 
     @app.middleware("http")
     async def boundary(request, call_next):
+        if settings.identity == "local" and (request.client is None or request.client.host != "127.0.0.1"):
+            return JSONResponse(
+                {"detail": "Development identities are limited to loopback."}, status_code=403
+            )
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             if request.headers.get("origin") != settings.origin:
                 return JSONResponse({"detail": "Request origin is not allowed."}, status_code=403)
@@ -245,7 +250,9 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
 
     @app.websocket("/live")
     async def live(socket: WebSocket):
-        if socket.headers.get("origin") != settings.origin:
+        if socket.headers.get("origin") != settings.origin or (
+            settings.identity == "local" and (socket.client is None or socket.client.host != "127.0.0.1")
+        ):
             await socket.close(code=1008)
             return
         session = identity.session_key(socket)
