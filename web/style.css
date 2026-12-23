@@ -22,9 +22,7 @@ button:disabled { opacity: .55; cursor: default; }
 .top, .column-heading, .thread-header, .account, .peer { display: flex; align-items: center; gap: 12px; }
 .top { height: 67px; padding: 0 clamp(16px, 3vw, 44px); justify-content: space-between; background: white; border-bottom: 1px solid var(--line); }
 .brand { display: inline-flex; align-items: center; gap: 11px; color: #19182c; text-decoration: none; font-weight: 730; font-size: 21px; letter-spacing: -.6px; }
-.mark { width: 34px; height: 34px; border-radius: 10px; background: var(--accent); position: relative; }
-.mark::before, .mark::after { content: ""; position: absolute; width: 14px; height: 10px; border: 2px solid #fff; border-radius: 6px; transform: rotate(-38deg); top: 12px; }
-.mark::before { left: 6px; }.mark::after { left: 13px; }
+.mark { width: 34px; height: 34px; flex: none; border-radius: 10px; background: var(--accent); }
 .workspace {
   display: grid; grid-template-columns: minmax(205px, 280px) minmax(0, 1fr) minmax(218px, 299px);
   height: calc(100dvh - 67px); max-width: 1600px; margin: auto; background: white;

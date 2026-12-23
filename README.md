@@ -2,9 +2,22 @@
 
 How much infrastructure does a private messaging app actually need?
 
-Interlink runs two-person conversations, shared appointments and optional Google sign-in and Calendar on one FastAPI process. SQLite stores the history. A WebSocket carries committed updates to open browsers. You can try an entire conversation and download an accepted appointment without setting up Google.
+Interlink is a two-user messaging and appointment app built with Python, FastAPI and TypeScript. It puts Google OpenID Connect sign-in, OAuth 2.0 Calendar access and real-time WebSocket delivery into one process. The local demo runs without Google credentials.
+
+## What it demonstrates
+
+| Area | How it works |
+|---|---|
+| **OAuth 2.0 and OpenID Connect (OIDC)** | Authlib runs Google's authorization code flow with PKCE (S256), single-use state and a nonce. Google Calendar permission is requested separately when the user adds an accepted appointment. |
+| **JSON Web Token (JWT) validation** | joserfc verifies the Google ID token's RS256 signature with Google's public keys. The server checks issuer, audience, expiration and nonce before creating an application session. |
+| **Sessions and access control** | The browser uses a revocable, opaque session cookie. FastAPI checks conversation membership for message history, sending and appointment operations. |
+| **Real-time messaging** | The TypeScript client sends commands over HTTP and receives committed updates over a session- and origin-checked WebSocket. After a reconnect it retrieves missed messages from paginated history. |
+| **Persistence and provider substitution** | SQLAlchemy and SQLite store users, messages and appointments. The composition root selects Google or loopback identity and supports Google Calendar alongside local iCalendar export. |
+| **Verification** | Pytest checks token validation and access rules. Playwright exercises two separate browser sessions. The benchmark records delivery latency, throughput and database reconciliation under load. |
 
 ![Interlink showing a conversation and an accepted appointment](docs/interlink.png)
+
+Google flows are exercised with controlled responses in the tests. Live Google sign-in and Calendar writes remain unverified.
 
 ## Try it with two users
 
@@ -44,7 +57,11 @@ flowchart LR
 | [`scheduling.py`](scheduling.py) | Appointment transitions and the event contract shared by both calendar adapters |
 | [`storage.py`](storage.py) | Schema, connections and transaction ownership |
 
-The account key is the identity provider plus its subject. The browser sends a separate session context with authenticated mutations, and the server checks it against the current cookie. On a session change the browser clears private views and invalidates pending reads and socket events. The context alone cannot authenticate a request. The Google ID token is verified with Google’s public keys and checked for issuer, audience, expiry, nonce and applicable token binding. The app uses an eight-hour opaque session cookie with a server-side digest. Sign-out revokes that session and its sockets. Calendar access tokens are used on the server for the authorized operation and discarded. Google account email stays on the server. The only account preference returned to its owner is the display time zone. The browser sees authenticated peers’ names, bios, initials and presence.
+### Identity, tokens and sessions
+
+OpenID Connect supplies the signed identity JWT. Interlink keys accounts by provider and subject, and checks the access token hash when the ID token includes an `at_hash` claim. A separate OAuth 2.0 access token authorizes the Calendar API call and is used only on the server for that operation. Interlink issues its own eight-hour session cookie and stores a digest server-side. Sign-out revokes the session and closes its sockets. [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth) · [PKCE](https://www.rfc-editor.org/rfc/rfc7636)
+
+The browser sends a session context with authenticated mutations, which the server checks against the current cookie. On a session change the browser clears private views and discards results from pending reads and socket events tied to the old session. Google account email stays on the server. Authenticated peers can see names, bios, initials and presence.
 
 Every history lookup, message send and appointment operation checks the caller’s membership. Messages are rendered as text. Mutations and socket upgrades require the configured origin. HTTP payloads, socket queues and per-account connections are bounded. The host operator can read the application database, including messages. A socket joins the live registry after the browser proves the upgrade and the server rechecks its session. Presence updates go to browsers watching that peer. Reconnect recovers committed messages through paged history. [FastAPI WebSockets](https://fastapi.tiangolo.com/advanced/websockets/)
 
@@ -56,7 +73,7 @@ Every history lookup, message send and appointment operation checks the caller�
 
 Calendar consent is requested when adding an accepted appointment to the signed-in user’s primary calendar. It uses `calendar.events.owned` and checks that the grant belongs to the same Google account. An invitation requires the recipient’s explicit consent when accepting and a separate confirmation from the proposer. An appointment/account pair has one stable event ID. If Google reports a conflict, Interlink reads the existing event and checks its marker and invitation state before treating the retry as complete. Permission denial or provider failure leaves the conversation and the `.ics` download available. The exported times use UTC. When entering a local clock time, the browser rejects a skipped daylight-saving time and uses its first occurrence for an ambiguous repeated time. [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth) · [Google event insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert) · [iCalendar RFC 5545](https://www.rfc-editor.org/rfc/rfc5545)
 
-Google token exchange, signed-token checks, permission errors and Calendar responses were exercised with local test doubles. Live Google credentials and invitations were outside this run.
+The [identity and Calendar tests](tests/test_app.py) cover signed-token rejection, callback state and PKCE, permission denial and Calendar responses. They use local keys and controlled Google responses.
 
 ## Verify and measure
 
