@@ -14,6 +14,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from identity import FLOW, GoogleIdentity, Identity, LocalIdentity, ProfileEdit
 from messaging import ConversationDraft, MessageDraft, Messaging, SocketHub
+from scheduling import (
+    CALENDAR_SCOPE,
+    CalendarRequest,
+    Decision,
+    GoogleCalendar,
+    ICalendar,
+    Proposal,
+    Scheduling,
+)
 from storage import Storage
 
 
@@ -62,7 +71,7 @@ class Settings:
             raise ValueError("Google Calendar requires Google identity.")
 
 
-def create_app(settings=None, *, identity_provider=None):
+def create_app(settings=None, *, identity_provider=None, calendar_provider=None):
     settings = settings or Settings.load()
     settings.validate()
     store = Storage(settings.database)
@@ -73,6 +82,8 @@ def create_app(settings=None, *, identity_provider=None):
     )
     identity = Identity(store, provider, settings.origin, settings.secure)
     messaging, hub = Messaging(store), SocketHub()
+    scheduling, ics = Scheduling(store), ICalendar()
+    external_calendar = calendar_provider or (GoogleCalendar() if settings.calendar == "google" else None)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -119,7 +130,11 @@ def create_app(settings=None, *, identity_provider=None):
 
     @app.get("/auth/options")
     def options():
-        return {"local": provider.local_names, "google": provider.key == "google"}
+        return {
+            "local": provider.local_names,
+            "google": provider.key == "google",
+            "calendar": external_calendar is not None,
+        }
 
     @app.post("/auth/local")
     async def local_login(request: Request, name: str = Body(embed=True, max_length=80)):
@@ -136,19 +151,42 @@ def create_app(settings=None, *, identity_provider=None):
     async def callback(request: Request, state: str = "", code: str = "", error: str = ""):
         response = RedirectResponse("/", status_code=303)
         response.delete_cookie(FLOW, secure=settings.secure, httponly=True, samesite="lax")
+        flow_is_calendar = False
         try:
             flow = await run_in_threadpool(identity.consume, request, state)
+            flow_is_calendar = flow["purpose"].startswith("calendar:")
             if error or not code or len(code) > 4096:
                 raise HTTPException(403, "Google authorization was cancelled or denied.")
             account, tokens = await provider.exchange(settings.origin + "/auth/callback", flow, code)
-            if flow["purpose"] != "login":
-                raise HTTPException(400, "Unknown authorization request.")
-            await run_in_threadpool(identity.login, request, response, account)
-            hub.revoke(identity.session_key(request))
+            if flow["purpose"] == "login":
+                await run_in_threadpool(identity.login, request, response, account)
+                hub.revoke(identity.session_key(request))
+            else:
+                actor = await run_in_threadpool(identity.user, request)
+                if external_calendar is None or (account.provider, account.subject) != (
+                    actor["provider"],
+                    actor["subject"],
+                ):
+                    raise HTTPException(403, "Choose the same Google account you used to sign in.")
+                _, appointment, invite = flow["purpose"].split(":")
+                scopes = tokens.get("scope", "").split()
+                if CALENDAR_SCOPE not in scopes:
+                    raise HTTPException(403, "Google Calendar permission was declined.")
+                event = await run_in_threadpool(scheduling.event, actor["id"], appointment, invite == "1")
+                await external_calendar.create(event, tokens.get("access_token"))
+                response.headers["location"] = "/?calendar=saved"
         except HTTPException as failure:
-            message = failure.detail
+            if flow_is_calendar:
+                response.headers["location"] = "/?calendar=" + (
+                    "denied"
+                    if failure.status_code in {401, 403}
+                    else "review"
+                    if failure.status_code == 409
+                    else "unavailable"
+                )
+                return response
             return JSONResponse(
-                {"detail": message},
+                {"detail": failure.detail},
                 status_code=failure.status_code,
                 headers={"Set-Cookie": response.headers["set-cookie"]},
             )
@@ -202,6 +240,46 @@ def create_app(settings=None, *, identity_provider=None):
             await socket.close(code=1008)
             return
         await hub.serve(socket, actor["id"], session, actor["expires"])
+
+    @app.get("/api/conversations/{channel}/appointments")
+    def appointments(channel: str, actor=Depends(identity.user)):
+        return scheduling.list(actor["id"], channel)
+
+    @app.post("/api/conversations/{channel}/appointments", status_code=201)
+    async def propose(channel: str, form: Proposal, actor=Depends(identity.user)):
+        appointment, peers = await run_in_threadpool(scheduling.propose, actor["id"], channel, form)
+        hub.publish(peers, {"type": "appointment", "channel": channel})
+        return appointment
+
+    @app.post("/api/appointments/{appointment}/decision")
+    async def decide(appointment: str, form: Decision, actor=Depends(identity.user)):
+        result, peers = await run_in_threadpool(scheduling.decide, actor["id"], appointment, form)
+        hub.publish(peers, {"type": "appointment", "channel": result["conversation"]})
+        return result
+
+    @app.get("/api/appointments/{appointment}/calendar.ics")
+    async def download(appointment: str, actor=Depends(identity.user)):
+        event = await run_in_threadpool(scheduling.event, actor["id"], appointment)
+        return await ics.create(event)
+
+    @app.post("/api/appointments/{appointment}/google")
+    async def calendar_start(
+        appointment: str,
+        form: CalendarRequest,
+        request: Request,
+        response: Response,
+        actor=Depends(identity.user),
+    ):
+        if external_calendar is None:
+            raise HTTPException(404, "Google Calendar is unavailable. Download an .ics file.")
+        await run_in_threadpool(scheduling.event, actor["id"], appointment, form.invite)
+        return await identity.begin(
+            f"calendar:{appointment}:{int(form.invite)}",
+            request,
+            response,
+            scope=f"openid {CALENDAR_SCOPE}",
+            session=identity.session_key(request),
+        )
 
     return app
 
