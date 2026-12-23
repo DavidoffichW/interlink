@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from identity import FLOW, GoogleIdentity, Identity, LocalIdentity, ProfileEdit
+from messaging import ConversationDraft, MessageDraft, Messaging, SocketHub
 from storage import Storage
 
 
@@ -71,6 +72,7 @@ def create_app(settings=None, *, identity_provider=None):
         else GoogleIdentity(settings.client_id, settings.client_secret)
     )
     identity = Identity(store, provider, settings.origin, settings.secure)
+    messaging, hub = Messaging(store), SocketHub()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -123,6 +125,7 @@ def create_app(settings=None, *, identity_provider=None):
     async def local_login(request: Request, name: str = Body(embed=True, max_length=80)):
         response = JSONResponse({"ok": True})
         await run_in_threadpool(identity.login, request, response, provider.local(name))
+        hub.revoke(identity.session_key(request))
         return response
 
     @app.post("/auth/google")
@@ -141,6 +144,7 @@ def create_app(settings=None, *, identity_provider=None):
             if flow["purpose"] != "login":
                 raise HTTPException(400, "Unknown authorization request.")
             await run_in_threadpool(identity.login, request, response, account)
+            hub.revoke(identity.session_key(request))
         except HTTPException as failure:
             message = failure.detail
             return JSONResponse(
@@ -153,6 +157,7 @@ def create_app(settings=None, *, identity_provider=None):
     @app.post("/auth/logout")
     async def logout(request: Request, response: Response):
         await run_in_threadpool(identity.sign_out, request, response)
+        hub.revoke(identity.session_key(request))
         return {"ok": True}
 
     @app.get("/api/me")
@@ -162,6 +167,41 @@ def create_app(settings=None, *, identity_provider=None):
     @app.patch("/api/me")
     def edit_profile(form: ProfileEdit, actor=Depends(identity.user)):
         return identity.profile(actor, form)
+
+    @app.get("/api/people")
+    async def people(actor=Depends(identity.user)):
+        return await run_in_threadpool(messaging.directory, actor["id"], hub.online())
+
+    @app.get("/api/conversations")
+    async def channels(actor=Depends(identity.user)):
+        return await run_in_threadpool(messaging.list, actor["id"], hub.online())
+
+    @app.post("/api/conversations")
+    def open_channel(form: ConversationDraft, actor=Depends(identity.user)):
+        return {"id": messaging.open(actor["id"], form.peer)}
+
+    @app.get("/api/conversations/{channel}/messages")
+    def history(channel: str, before: int | None = Query(None, ge=1), actor=Depends(identity.user)):
+        return messaging.history(actor["id"], channel, before)
+
+    @app.post("/api/conversations/{channel}/messages", status_code=201)
+    async def send(channel: str, draft: MessageDraft, actor=Depends(identity.user)):
+        message, peers = await run_in_threadpool(messaging.send, actor["id"], channel, draft.text)
+        hub.publish(peers, {"type": "message", "message": message})
+        return message
+
+    @app.websocket("/live")
+    async def live(socket: WebSocket):
+        if socket.headers.get("origin") != settings.origin:
+            await socket.close(code=1008)
+            return
+        session = identity.session_key(socket)
+        revision = hub.session_revision
+        actor = await run_in_threadpool(identity.lookup, session)
+        if actor is None or revision != hub.session_revision:
+            await socket.close(code=1008)
+            return
+        await hub.serve(socket, actor["id"], session, actor["expires"])
 
     return app
 
