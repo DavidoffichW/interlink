@@ -24,6 +24,8 @@ from starlette.concurrency import run_in_threadpool
 from storage import flows, sessions, users
 
 SESSION = "interlink_session"
+CONTEXT_HEADER = "X-Interlink-Context"
+CONTEXT_CHANGED = "X-Interlink-Context-Changed"
 FLOW = "interlink_flow"
 SESSION_AGE = 8 * 3600
 FLOW_AGE = 600
@@ -200,10 +202,28 @@ class Identity:
                 .first()
             )
 
-    def user(self, request: Request):
-        row = self.lookup(self.session_key(request))
+    @staticmethod
+    def context(key):
+        # A separate equality marker. Only the HttpOnly cookie authenticates requests.
+        return digest("interlink-context:" + key)
+
+    def require_session(self, key):
+        row = self.lookup(key)
         if row is None:
             raise HTTPException(401, "Sign in to continue.")
+        return row
+
+    def user(self, request: Request):
+        key = self.session_key(request)
+        row = self.require_session(key)
+        expected = request.headers.get(CONTEXT_HEADER)
+        if expected is not None or request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if expected != self.context(key):
+                raise HTTPException(
+                    409,
+                    "Your sign-in changed. Check your account before continuing.",
+                    headers={CONTEXT_CHANGED: "1"},
+                )
         return row
 
     def seed(self):

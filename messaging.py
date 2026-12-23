@@ -8,10 +8,10 @@ from uuid import uuid4
 
 from fastapi import HTTPException, WebSocketDisconnect
 from pydantic import BaseModel, Field
-from sqlalchemy import insert, or_, select
+from sqlalchemy import func, insert, or_, select
 
 from identity import public_profile
-from storage import conversations, messages, users
+from storage import appointments, conversations, messages, users
 
 
 class MessageDraft(BaseModel):
@@ -89,9 +89,21 @@ class Messaging:
             .correlate(conversations)
             .scalar_subquery()
         )
+        pending = (
+            select(func.count())
+            .select_from(appointments)
+            .where(
+                appointments.c.conversation == conversations.c.id,
+                appointments.c.proposer != actor,
+                appointments.c.status == "proposed",
+            )
+            .correlate(conversations)
+            .scalar_subquery()
+        )
         query = (
             select(
                 conversations.c.id.label("channel"),
+                pending.label("pending"),
                 users,
                 messages.c.text.label("preview"),
                 messages.c.sent.label("latest"),
@@ -106,6 +118,7 @@ class Messaging:
                     "id": row["channel"],
                     "peer": public_profile(row, row["id"] in online),
                     "preview": row["preview"],
+                    "pending": row["pending"],
                     "latest": row["latest"],
                 }
                 for row in conn.execute(query).mappings()

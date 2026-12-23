@@ -45,7 +45,9 @@ def login(client, name):
     token = client.cookies[SESSION]
     assert "HttpOnly" in response.headers["set-cookie"]
     client.cookies.clear()
-    return {"Cookie": f"{SESSION}={token}", "Origin": origin}
+    headers = {"Cookie": f"{SESSION}={token}", "Origin": origin}
+    headers["X-Interlink-Context"] = client.get("/api/me", headers=headers).headers["X-Interlink-Context"]
+    return headers
 
 
 def get_me(client, auth):
@@ -103,6 +105,7 @@ def test_session_rotation_logout_and_public_projection(client, room):
     client.post("/auth/local", headers=maya, json={"name": "Maya Chen"}).raise_for_status()
     rotated = {"Cookie": f"{SESSION}={client.cookies[SESSION]}", **POST}
     client.cookies.clear()
+    rotated["X-Interlink-Context"] = client.get("/api/me", headers=rotated).headers["X-Interlink-Context"]
     assert client.get("/api/me", headers=maya).status_code == 401
     assert get_me(client, rotated)["id"] == before["id"]
     assert client.post("/auth/logout", headers=rotated, json={}).status_code == 200

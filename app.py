@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from identity import FLOW, GoogleIdentity, Identity, LocalIdentity, ProfileEdit
+from identity import CONTEXT_HEADER, FLOW, GoogleIdentity, Identity, LocalIdentity, ProfileEdit
 from messaging import ConversationDraft, MessageDraft, Messaging, SocketHub
 from scheduling import (
     CALENDAR_SCOPE,
@@ -187,8 +187,9 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
             if flow["purpose"] == "login":
                 await run_in_threadpool(identity.login, request, response, account)
                 hub.revoke(identity.session_key(request))
+                response.headers["location"] = "/?identity=changed"
             else:
-                actor = await run_in_threadpool(identity.user, request)
+                actor = await run_in_threadpool(identity.require_session, identity.session_key(request))
                 if external_calendar is None or (account.provider, account.subject) != (
                     actor["provider"],
                     actor["subject"],
@@ -219,13 +220,14 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
         return response
 
     @app.post("/auth/logout")
-    async def logout(request: Request, response: Response):
+    async def logout(request: Request, response: Response, actor=Depends(identity.user)):
         await run_in_threadpool(identity.sign_out, request, response)
         hub.revoke(identity.session_key(request))
         return {"ok": True}
 
     @app.get("/api/me")
-    def me(actor=Depends(identity.user)):
+    def me(request: Request, response: Response, actor=Depends(identity.user)):
+        response.headers[CONTEXT_HEADER] = identity.context(identity.session_key(request))
         return identity.profile(actor)
 
     @app.patch("/api/me")
@@ -266,7 +268,12 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
         session = identity.session_key(socket)
         revision = hub.session_revision
         actor = await run_in_threadpool(identity.lookup, session)
-        if actor is None or revision != hub.session_revision:
+        expected = socket.query_params.get("context")
+        if (
+            actor is None
+            or revision != hub.session_revision
+            or (expected is not None and expected != identity.context(session))
+        ):
             await socket.close(code=1008)
             return
         await hub.serve(socket, actor["id"], session, actor["expires"])
