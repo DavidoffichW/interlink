@@ -6,8 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from identity import FLOW, GoogleIdentity, Identity, LocalIdentity, ProfileEdit
 from storage import Storage
 
 
@@ -37,7 +42,7 @@ class Settings:
 
     def validate(self):
         url = urlsplit(self.origin)
-        loopback = url.hostname in {"127.0.0.1", "localhost", "::1"}
+        loopback = url.hostname in {"127.0.0.1", "localhost"}
         if (
             not url.hostname
             or url.username
@@ -56,22 +61,107 @@ class Settings:
             raise ValueError("Google Calendar requires Google identity.")
 
 
-def create_app(settings=None):
+def create_app(settings=None, *, identity_provider=None):
     settings = settings or Settings.load()
     settings.validate()
     store = Storage(settings.database)
+    provider = identity_provider or (
+        LocalIdentity()
+        if settings.identity == "local"
+        else GoogleIdentity(settings.client_id, settings.client_secret)
+    )
+    identity = Identity(store, provider, settings.origin, settings.secure)
 
     @asynccontextmanager
     async def lifespan(app):
         store.initialize()
-        yield
-        store.engine.dispose()
+        identity.seed()
+        try:
+            yield
+        finally:
+            store.engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(settings.origin).hostname])
+
+    @app.middleware("http")
+    async def boundary(request, call_next):
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if request.headers.get("origin") != settings.origin:
+                return JSONResponse({"detail": "Request origin is not allowed."}, status_code=403)
+            size = request.headers.get("content-length", "")
+            if not size.isascii() or not size.isdecimal() or len(size) > 8 or int(size) > 8192:
+                return JSONResponse({"detail": "Request body is missing or too large."}, status_code=413)
+        response = await call_next(request)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'self'; connect-src 'self' "
+                + settings.origin.replace("https:", "wss:", 1).replace("http:", "ws:", 1),
+            }
+        )
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request, error):
+        return JSONResponse({"detail": "Check the fields and try again."}, status_code=422)
+
+    @app.get("/auth/options")
+    def options():
+        return {"local": provider.local_names, "google": provider.key == "google"}
+
+    @app.post("/auth/local")
+    async def local_login(request: Request, name: str = Body(embed=True, max_length=80)):
+        response = JSONResponse({"ok": True})
+        await run_in_threadpool(identity.login, request, response, provider.local(name))
+        return response
+
+    @app.post("/auth/google")
+    async def google_start(request: Request, response: Response):
+        return await identity.begin("login", request, response, scope="openid email profile")
+
+    @app.get("/auth/callback")
+    async def callback(request: Request, state: str = "", code: str = "", error: str = ""):
+        response = RedirectResponse("/", status_code=303)
+        response.delete_cookie(FLOW, secure=settings.secure, httponly=True, samesite="lax")
+        try:
+            flow = await run_in_threadpool(identity.consume, request, state)
+            if error or not code or len(code) > 4096:
+                raise HTTPException(403, "Google authorization was cancelled or denied.")
+            account, tokens = await provider.exchange(settings.origin + "/auth/callback", flow, code)
+            if flow["purpose"] != "login":
+                raise HTTPException(400, "Unknown authorization request.")
+            await run_in_threadpool(identity.login, request, response, account)
+        except HTTPException as failure:
+            message = failure.detail
+            return JSONResponse(
+                {"detail": message},
+                status_code=failure.status_code,
+                headers={"Set-Cookie": response.headers["set-cookie"]},
+            )
+        return response
+
+    @app.post("/auth/logout")
+    async def logout(request: Request, response: Response):
+        await run_in_threadpool(identity.sign_out, request, response)
+        return {"ok": True}
+
+    @app.get("/api/me")
+    def me(actor=Depends(identity.user)):
+        return identity.profile(actor)
+
+    @app.patch("/api/me")
+    def edit_profile(form: ProfileEdit, actor=Depends(identity.user)):
+        return identity.profile(actor, form)
 
     return app
 
