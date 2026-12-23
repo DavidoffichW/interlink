@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interlink</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/client.js" type="module"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Interlink</a>
+    <div id="account" class="account" hidden>
+      <button id="profile" type="button">Profile</button>
+      <button id="logout" type="button">Sign out</button>
+    </div>
+  </header>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <main id="signin" class="signin" hidden>
+    <h1>Sign in</h1>
+    <div id="identities"></div>
+  </main>
+  <main id="workspace" class="workspace" hidden>
+    <nav class="sidebar" aria-label="Conversations">
+      <div class="column-heading">
+        <h1>Messages</h1>
+        <button type="button" id="new" aria-label="New conversation" title="New conversation">+</button>
+      </div>
+      <div id="channels" class="channels"></div>
+    </nav>
+    <section class="thread" aria-label="Active conversation">
+      <div id="empty" class="empty">
+        <h2>Open a conversation</h2>
+        <p>Choose a conversation or start a new one.</p>
+      </div>
+      <div id="conversation" class="conversation" hidden>
+        <header class="thread-header">
+          <button type="button" class="mobile" id="back" aria-label="Back to conversations">←</button>
+          <div id="peer" class="peer"></div>
+          <button type="button" id="new-event">Propose appointment</button>
+          <button type="button" class="mobile" id="details">Details</button>
+        </header>
+        <div id="scrollback" class="scrollback" tabindex="0" aria-label="Message history">
+          <button type="button" id="older" hidden>Earlier messages</button>
+          <div id="messages" role="log" aria-label="Messages" aria-live="polite"></div>
+        </div>
+        <form id="compose" class="compose">
+          <label class="sr" for="message">Message</label>
+          <textarea id="message" maxlength="2000" placeholder="Write a message…" rows="1" required></textarea>
+          <button class="primary" type="submit">Send</button>
+        </form>
+      </div>
+    </section>
+    <aside id="sidebar-details" class="context" aria-label="Conversation details"></aside>
+  </main>
+
+  <dialog id="people-dialog" aria-labelledby="people-title">
+    <header><h2 id="people-title">New conversation</h2><form method="dialog"><button aria-label="Close">×</button></form></header>
+    <div id="people"></div>
+  </dialog>
+  <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <header><h2 id="profile-title">Your profile</h2><form method="dialog"><button aria-label="Close">×</button></form></header>
+    <form id="edit-profile" class="fields">
+      <label>Display name <input id="name" maxlength="80" required></label>
+      <label>Bio <textarea id="bio" maxlength="240" rows="2"></textarea></label>
+      <label>Display time zone <input id="timezone" maxlength="64" required></label>
+
+      <button class="primary" type="submit">Save profile</button>
+    </form>
+  </dialog>
+  <dialog id="appointment-dialog" aria-labelledby="appointment-title">
+    <header><h2 id="appointment-title">Propose appointment</h2><form method="dialog"><button aria-label="Close">×</button></form></header>
+    <form id="propose" class="fields">
+      <label>Title <input id="title" maxlength="120" required></label>
+      <label>Date and time <input id="starts" type="datetime-local" required></label>
+      <p id="browser-zone" class="subtle"></p>
+      <label>Duration in minutes <input id="minutes" type="number" min="5" max="720" value="30" required></label>
+      <button class="primary" type="submit">Send proposal</button>
+    </form>
+  </dialog>
+  <dialog id="details-dialog" aria-labelledby="details-title">
+    <header><h2 id="details-title">Conversation details</h2><form method="dialog"><button aria-label="Close">×</button></form></header>
+    <div id="dialog-details"></div>
+  </dialog>
+</body>
+</html>

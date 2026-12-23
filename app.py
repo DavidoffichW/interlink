@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -95,6 +95,19 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
             store.engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    web = Path(__file__).resolve().parent / "web"
+
+    @app.get("/")
+    def workspace():
+        return FileResponse(web / "index.html", media_type="text/html")
+
+    @app.get("/assets/{asset}")
+    def static_asset(asset: str):
+        types = {"style.css": "text/css", "client.js": "text/javascript"}
+        if asset not in types or not (web / asset).is_file():
+            raise HTTPException(404, "Asset unavailable.")
+        return FileResponse(web / asset, media_type=types[asset])
 
     @app.get("/health")
     def health():
@@ -215,8 +228,10 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
         return await run_in_threadpool(messaging.list, actor["id"], hub.online())
 
     @app.post("/api/conversations")
-    def open_channel(form: ConversationDraft, actor=Depends(identity.user)):
-        return {"id": messaging.open(actor["id"], form.peer)}
+    async def open_channel(form: ConversationDraft, actor=Depends(identity.user)):
+        channel = await run_in_threadpool(messaging.open, actor["id"], form.peer)
+        hub.publish((actor["id"], form.peer), {"type": "conversation"})
+        return {"id": channel}
 
     @app.get("/api/conversations/{channel}/messages")
     def history(channel: str, before: int | None = Query(None, ge=1), actor=Depends(identity.user)):
