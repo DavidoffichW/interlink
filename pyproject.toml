@@ -1,0 +1,31 @@
+[project]
+name = "interlink"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "authlib>=1.7.1,<2",
+    "fastapi>=0.128,<1",
+    "httpx>=0.28,<1",
+    "icalendar>=6,<8",
+    "joserfc>=1.6,<2",
+    "sqlalchemy>=2.0,<2.1",
+    "tzdata>=2025.2",
+    "uvicorn>=0.40,<1",
+    "websockets>=15,<17",
+]
+
+[dependency-groups]
+dev = ["playwright>=1.50,<2", "psutil>=7,<8", "pytest>=8,<10", "ruff>=0.13,<1"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

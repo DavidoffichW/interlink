@@ -1,0 +1,11 @@
+.local/
+.venv/
+.env
+node_modules/
+web/client.js
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.sqlite3*
+playwright-report/
+test-results/
