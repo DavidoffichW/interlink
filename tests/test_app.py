@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -20,6 +20,7 @@ from websockets.sync.client import connect
 
 from app import Settings, create_app
 from identity import SESSION, GoogleIdentity, LocalIdentity, verify_google
+from messaging import Connection, SocketHub
 from scheduling import CALENDAR_SCOPE, CalendarEvent, GoogleCalendar
 
 ORIGIN = "http://127.0.0.1:8000"
@@ -113,6 +114,19 @@ def test_session_rotation_logout_and_public_projection(client, room):
     assert get_me(client, jon)["id"] != before["id"]
 
 
+def test_context_is_a_guard_and_cannot_authenticate_by_itself(client, room):
+    maya, jon, _, _ = room
+    marker = {"X-Interlink-Context": maya["X-Interlink-Context"]}
+    assert client.get("/api/me", headers=marker).status_code == 401
+    rejected = client.patch(
+        "/api/me", headers=jon | marker, json={"name": "Wrong actor", "bio": "", "timezone": "UTC"}
+    )
+    assert rejected.status_code == 409
+    assert get_me(client, jon)["name"] == "Jon Bell"
+    assert client.post("/auth/logout", headers=jon | marker, json={}).status_code == 409
+    assert client.get("/api/me", headers=jon).is_success
+
+
 def test_provider_change_cannot_reuse_local_sessions(client, settings):
     session = login(client, "Maya Chen")
     google = replace(settings, identity="google", client_id="public-id", client_secret="fixture-only")
@@ -159,7 +173,7 @@ def test_realtime_two_connections_and_reconnect(live_server):
         url = live_server.replace("http:", "ws:", 1) + "/live"
 
         def socket_for(actor):
-            return connect(
+            socket = connect(
                 url,
                 additional_headers={"Cookie": actor["Cookie"]},
                 origin=live_server,
@@ -167,6 +181,8 @@ def test_realtime_two_connections_and_reconnect(live_server):
                 close_timeout=3,
                 proxy=None,
             )
+            socket.send(actor["X-Interlink-Context"])
+            return socket
 
         def online():
             peers = client.get("/api/conversations", headers=maya).json()
@@ -438,14 +454,22 @@ def test_google_calendar_errors(upstream, expected):
     assert failure.value.status_code == expected
 
 
-def test_scheduling_provider_substitution(settings):
+@pytest.mark.parametrize(
+    ("account", "grant", "expected"),
+    [
+        ("Maya Chen", CALENDAR_SCOPE, "saved"),
+        ("Jon Bell", CALENDAR_SCOPE, "denied"),
+        ("Maya Chen", "openid", "denied"),
+    ],
+)
+def test_scheduling_provider_substitution(settings, account, grant, expected):
     class Provider(LocalIdentity):
         async def begin(self, callback, flow, scope):
             assert CALENDAR_SCOPE in scope
             return "https://accounts.example.invalid/authorize?state=" + flow["state"]
 
         async def exchange(self, callback, flow, code):
-            return self.local("Maya Chen"), {"scope": CALENDAR_SCOPE, "access_token": "fixture-grant"}
+            return self.local(account), {"scope": grant, "access_token": "fixture-grant"}
 
     class CalendarDouble:
         calls = []
@@ -471,6 +495,70 @@ def test_scheduling_provider_substitution(settings):
             params={"code": "fixture", "state": state},
             follow_redirects=False,
         )
-        assert response.headers["location"] == "/?calendar=saved"
-        [(event, token)] = calendar.calls
-        assert event.attendee is None and token == "fixture-grant"
+        assert response.headers["location"] == "/?calendar=" + expected
+        if expected == "saved":
+            [(event, token)] = calendar.calls
+            assert event.attendee is None and token == "fixture-grant"
+        else:
+            assert not calendar.calls
+            assert client.get(path + "/calendar.ics", headers=maya).is_success
+
+
+def test_upgrade_disconnect_never_sends_or_registers():
+    class Disconnected:
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            return {"type": "websocket.disconnect", "code": 1006}
+
+        async def send_json(self, payload):
+            pytest.fail("Attempted ASGI websocket.send before the client completed its upgrade.")
+
+    async def lookup():
+        pytest.fail("Disconnected client should not be admitted.")
+
+    hub = SocketHub()
+    asyncio.run(hub.serve(Disconnected(), "key", "proof", lookup))
+    assert not hub.connections and not hub.online()
+
+
+def test_rotation_while_waiting_for_subscribed_session():
+    class Socket:
+        code = None
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            return {"type": "websocket.receive", "text": "proof"}
+
+        async def close(self, code):
+            self.code = code
+
+    hub = SocketHub()
+    socket = Socket()
+
+    async def lookup():
+        hub.revoke("key")
+        return {"id": "actor", "expires": time.time() + 60}
+
+    asyncio.run(hub.serve(socket, "key", "proof", lookup))
+    assert socket.code == 1008
+    assert not hub.connections and not hub.online()
+
+
+def test_presence_only_notifies_watchers_and_overflow_is_local():
+    async def run():
+        hub = SocketHub()
+        watcher, stranger = Connection("one", ready=True), Connection("two", ready=True)
+        hub.connections.update(watcher={watcher}, stranger={stranger})
+        hub.watch("watcher", ["peer"])
+        hub.presence("peer", True)
+        assert watcher.queue.get_nowait() == {"type": "presence", "user": "peer", "online": True}
+        assert stranger.queue.empty()
+        for _ in range(33):
+            hub.publish(["watcher"], {"type": "message"})
+        assert watcher.close.is_set() and not stranger.close.is_set()
+
+    asyncio.run(run())

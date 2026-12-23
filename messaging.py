@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -159,20 +160,34 @@ class Messaging:
 @dataclass(eq=False)
 class Connection:
     session: str
-    expires: int
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=32))
     close: asyncio.Event = field(default_factory=asyncio.Event)
+    ready: bool = False
 
 
 class SocketHub:
-    """All methods run on the server event loop. Database work stays in a worker thread."""
+    """Own established connections and only notify browsers watching the affected peers."""
 
     def __init__(self):
         self.connections: dict[str, set[Connection]] = {}
+        self.watched: dict[str, set[str]] = {}
         self.session_revision = 0
 
     def online(self):
-        return frozenset(self.connections)
+        return frozenset(
+            user
+            for user, connections in self.connections.items()
+            if any(connection.ready for connection in connections)
+        )
+
+    def watch(self, actor, peers):
+        if actor in self.connections:
+            self.watched[actor] = set(peers)
+
+    def watch_pair(self, first, second):
+        for actor, peer in ((first, second), (second, first)):
+            if actor in self.connections:
+                self.watched.setdefault(actor, set()).add(peer)
 
     def publish(self, users, event):
         for user in users:
@@ -183,7 +198,8 @@ class SocketHub:
                     connection.queue.put_nowait(event)
 
     def presence(self, user, online):
-        self.publish(self.online(), {"type": "presence", "user": user, "online": online})
+        viewers = [viewer for viewer, peers in self.watched.items() if user in peers]
+        self.publish(viewers, {"type": "presence", "user": user, "online": online})
 
     def revoke(self, session):
         self.session_revision += 1
@@ -192,45 +208,74 @@ class SocketHub:
                 if connection.session == session:
                     connection.close.set()
 
-    async def serve(self, socket, actor, session, expires):
-        existing = self.connections.get(actor, set())
-        if len(existing) >= 8 or sum(map(len, self.connections.values())) >= 512:
-            await socket.close(code=1013)
-            return
-        connection = Connection(session, expires)
-        first = not existing
-        self.connections.setdefault(actor, existing).add(connection)
-        tasks = []
+    async def serve(self, socket, session, context, lookup):
         try:
             await socket.accept()
+            # ASGI accept can return while the TCP transport is closing. A frame
+            # from the browser proves a completed upgrade before we send anything.
+            proof = await asyncio.wait_for(socket.receive(), timeout=3)
+            if proof["type"] == "websocket.disconnect":
+                return
+            if proof.get("text") != context:
+                await socket.close(code=1008)
+                return
+            revision = self.session_revision
+            account = await lookup()
+            if account is None or revision != self.session_revision:
+                await socket.close(code=1008)
+                return
+            await self.activate(socket, account["id"], session, account["expires"])
+        except TimeoutError:
+            with suppress(WebSocketDisconnect, OSError):
+                await socket.close(code=1013)
+        except (WebSocketDisconnect, OSError):
+            pass
+
+    async def activate(self, socket, actor, session, expires):
+        existing = self.connections.setdefault(actor, set())
+        if len(existing) >= 8 or sum(map(len, self.connections.values())) >= 512:
+            if not existing:
+                self.connections.pop(actor)
+            await socket.close(code=1013)
+            return
+        connection = Connection(session)
+        existing.add(connection)
+        tasks = []
+        try:
+            await asyncio.wait_for(socket.send_json({"type": "ready"}), timeout=5)
+            if connection.close.is_set():
+                await socket.close(code=1008)
+                return
+            first = not any(item.ready for item in existing)
+            connection.ready = True
             if first:
                 self.presence(actor, True)
-            await socket.send_json({"type": "ready"})
-            tasks = [
-                asyncio.create_task(self.write(socket, connection)),
-                asyncio.create_task(socket.receive()),
-                asyncio.create_task(connection.close.wait()),
-                asyncio.create_task(asyncio.sleep(max(0, expires - time.time()))),
-            ]
+            writer = asyncio.create_task(self.write(socket, connection))
+            reader = asyncio.create_task(socket.receive())
+            revoked = asyncio.create_task(connection.close.wait())
+            expired = asyncio.create_task(asyncio.sleep(max(0, expires - time.time())))
+            tasks = [writer, reader, revoked, expired]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if tasks[1] in done and tasks[1].result()["type"] == "websocket.disconnect":
+            if reader in done and reader.result()["type"] == "websocket.disconnect":
                 return
-            if tasks[0] in done:
-                tasks[0].result()
-            code = 1008 if tasks[1] in done or tasks[3] in done else 1013
-            await socket.close(code=code)
-        except (WebSocketDisconnect, OSError, TimeoutError):
-            pass
+            if writer in done:
+                writer.result()
+            # Stop the outbound task before sending a close frame.
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            await socket.close(code=1008 if reader in done or expired in done else 1013)
         finally:
             for task in tasks:
                 task.cancel()
             existing.remove(connection)
+            if connection.ready and not any(item.ready for item in existing):
+                self.presence(actor, False)
             if not existing:
                 self.connections.pop(actor)
-                self.presence(actor, False)
+                self.watched.pop(actor, None)
             await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     async def write(socket, connection):
-        while True:
+        while not connection.close.is_set():
             await asyncio.wait_for(socket.send_json(await connection.queue.get()), timeout=5)

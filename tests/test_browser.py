@@ -213,6 +213,7 @@ def test_shared_browser_invalidates_private_view(live_server, tmp_path, change):
         expect(old.locator("#message")).to_have_value("")
         expect(old.locator("#bio")).to_have_value("")
         expect(old.locator("#name")).to_have_value("")
+        expect(old.locator("#details")).to_have_text("Details")
         assert old.evaluate("sessionStorage.getItem('interlink-conversation')") is None
         browser.close()
 
@@ -222,6 +223,13 @@ def test_delayed_history_cannot_repopulate_replaced_session(live_server):
         browser = playwright.chromium.launch(channel=os.getenv("INTERLINK_BROWSER_CHANNEL") or None)
         shared = browser.new_context()
         old, other = shared.new_page(), shared.new_page()
+        old.add_init_script("""{
+          const NativeWebSocket = WebSocket;
+          window.testSockets = [];
+          window.WebSocket = class extends NativeWebSocket {
+            constructor(...args) { super(...args); window.testSockets.push(this); }
+          };
+        }""")
         for page in (old, other):
             page.goto(live_server)
         old.get_by_role("button", name="Continue as Maya Chen").click()
@@ -242,6 +250,7 @@ def test_delayed_history_cannot_repopulate_replaced_session(live_server):
         old.get_by_role("button", name=re.compile("^Jon Bell,")).click()
         old.wait_for_function("!document.querySelector('#messages').textContent")
         assert held and "Late private evidence" in held[0][1].text()
+        old_message = held[0][1].json()["messages"][0]
 
         assert other.request.post(
             f"{live_server}/auth/local", headers={"Origin": live_server}, data={"name": "Riley Park"}
@@ -250,6 +259,12 @@ def test_delayed_history_cannot_repopulate_replaced_session(live_server):
         route, old_response = held[0]
         with suppress(PlaywrightError):
             route.fulfill(response=old_response)
+        old.wait_for_function("window.testSockets[0].readyState === WebSocket.CLOSED")
+        old.evaluate(
+            """message => window.testSockets[0].dispatchEvent(
+          new MessageEvent('message', {data: JSON.stringify({type: 'message', message})}))""",
+            old_message,
+        )
         assert "Late private evidence" not in old.locator("body").inner_text()
         expect(old.locator("#messages")).to_be_empty()
         browser.close()

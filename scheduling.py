@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 from fastapi import HTTPException, Response
 from icalendar import Calendar, Event
 from pydantic import AwareDatetime, BaseModel, Field, field_validator

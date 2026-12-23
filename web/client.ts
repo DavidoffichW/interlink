@@ -393,6 +393,8 @@ function clearThread() {
   node("conversation").hidden = true;
   node("empty").hidden = false;
   node("older").hidden = true;
+  node("details").textContent = "Details";
+  node("details").removeAttribute("aria-label");
 }
 
 function closeSocket() {
@@ -434,9 +436,13 @@ function changedSession() {
 function connect() {
   if (!context || socket || document.hidden) return;
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  const connection = new WebSocket(scheme + "//" + location.host + "/live?context=" + context);
+  const connection = new WebSocket(scheme + "//" + location.host + "/live");
   const session = browserSession;
+  const expected = context;
   socket = connection;
+  connection.onopen = () => {
+    if (socket === connection && !session.signal.aborted) connection.send(expected);
+  };
   connection.onmessage = ({ data }) => {
     if (socket !== connection || session.signal.aborted) return;
     const event = JSON.parse(data) as Live;

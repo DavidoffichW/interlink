@@ -1,12 +1,22 @@
 """Interlink's process entry point and service composition."""
 
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
@@ -240,11 +250,14 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
 
     @app.get("/api/conversations")
     async def channels(actor=Depends(identity.user)):
-        return await run_in_threadpool(messaging.list, actor["id"], hub.online())
+        result = await run_in_threadpool(messaging.list, actor["id"], hub.online())
+        hub.watch(actor["id"], (item["peer"]["id"] for item in result))
+        return result
 
     @app.post("/api/conversations")
     async def open_channel(form: ConversationDraft, actor=Depends(identity.user)):
         channel = await run_in_threadpool(messaging.open, actor["id"], form.peer)
+        hub.watch_pair(actor["id"], form.peer)
         hub.publish((actor["id"], form.peer), {"type": "conversation"})
         return {"id": channel}
 
@@ -268,15 +281,15 @@ def create_app(settings=None, *, identity_provider=None, calendar_provider=None)
         session = identity.session_key(socket)
         revision = hub.session_revision
         actor = await run_in_threadpool(identity.lookup, session)
-        expected = socket.query_params.get("context")
-        if (
-            actor is None
-            or revision != hub.session_revision
-            or (expected is not None and expected != identity.context(session))
-        ):
-            await socket.close(code=1008)
+        if actor is None or revision != hub.session_revision:
+            with suppress(WebSocketDisconnect, OSError):
+                await socket.close(code=1008)
             return
-        await hub.serve(socket, actor["id"], session, actor["expires"])
+
+        async def lookup():
+            return await run_in_threadpool(identity.lookup, session)
+
+        await hub.serve(socket, session, identity.context(session), lookup)
 
     @app.get("/api/conversations/{channel}/appointments")
     def appointments(channel: str, actor=Depends(identity.user)):

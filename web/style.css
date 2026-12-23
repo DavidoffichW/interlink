@@ -63,6 +63,7 @@ h1 { font-size: 22px; letter-spacing: -.4px; } h2 { font-size: 17px; } h3 { font
 .compose { display: flex; align-items: stretch; gap: 9px; border-top: 1px solid var(--line); padding: 14px clamp(12px, 3vw, 32px) 18px; background: white; }
 textarea, input { width: 100%; background: white; border: 1px solid #dcd9e9; border-radius: 8px; color: inherit; padding: 9px 11px; }
 textarea { resize: vertical; min-height: 41px; max-height: 100px; }
+.compose textarea { min-width: 0; }
 .compose .primary { min-width: 66px; }
 .context h2, #dialog-details h2 { margin-bottom: 12px; }
 .context-summary { border-bottom: 1px solid var(--line); padding-bottom: 16px; margin-bottom: 19px; overflow-wrap: anywhere; }
@@ -110,4 +111,9 @@ dialog header { display: flex; align-items: center; justify-content: space-betwe
   #new-event, #details { max-width: 39%; overflow-wrap: anywhere; }
   .peer .avatar { display: none; }
   .signin { margin-inline: 15px; }
+}
+@media (max-width: 360px) {
+  .top { padding-inline: 10px; }
+  .brand { font-size: 18px; gap: 7px; }
+  .account button { padding-inline: 6px; }
 }
